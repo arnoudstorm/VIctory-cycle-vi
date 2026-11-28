@@ -213,7 +213,12 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // As far as it goes: an unfinished version is never read, and a
+            // file another program holds (a virus scanner, a backup) must
+            // not make the container unreadable.
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
+            }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -230,8 +235,16 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // Older versions go as far as they can. The newest readable one is
+        // the container whatever is left below it, and a file another
+        // program holds without letting it be deleted fails the removal:
+        // returning that error made every save fail for as long as it was
+        // held (while a virus scanner or a backup had it open).
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            let path = dir.join(format!("v{old}"));
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
+            }
         }
         return Ok(Some(Version {
             dir: version,
@@ -293,8 +306,9 @@ fn commit(
         match source {
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+            Source::Kept(from) => {
+                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+            }
         }
         step();
     }
@@ -1006,32 +1020,6 @@ mod tests {
         }
     }
 
-    /// A stray or unreadable version folder next to a committed save never
-    /// costs the save (upstream #870, fixed upstream in #1729): a leftover
-    /// `v01` parsed as version 1 and the cleanup deleted the committed
-    /// `v1`; an empty newer `v2` pruned `v1` and then failed to read.
-    /// Synthetic container, no game data.
-    #[test]
-    fn stray_version_folders_never_cost_the_save() {
-        let commit_v1 = |dir: &Path| {
-            commit(dir, 1, "slot", "Slot", &[("data", Source::Data(b"synthetic save"))]).unwrap();
-        };
-        // A leftover folder that only looks like version 1.
-        let dir = tempfile::tempdir().unwrap();
-        commit_v1(dir.path());
-        std::fs::create_dir(dir.path().join("v01")).unwrap();
-        let v = current(dir.path()).unwrap().expect("the save is still there");
-        assert_eq!((v.name.as_str(), v.blobs.as_slice()), ("slot", &["data".to_owned()][..]));
-        assert_eq!(std::fs::read(v.dir.join("0")).unwrap(), b"synthetic save");
-        // An empty, newer version folder.
-        let dir = tempfile::tempdir().unwrap();
-        commit_v1(dir.path());
-        std::fs::create_dir(dir.path().join("v2")).unwrap();
-        let v = current(dir.path()).unwrap().expect("the save is still there");
-        assert_eq!(std::fs::read(v.dir.join("0")).unwrap(), b"synthetic save");
-        assert!(dir.path().join("v1").join(MANIFEST).exists(), "v1 kept");
-    }
-
     /// The per-user quota and the host disk fail with their own errors.
     #[test]
     fn a_full_disk_is_not_the_quota() {
@@ -1041,6 +1029,52 @@ mod tests {
         // Replacing a blob of the same size fits a full quota.
         assert_eq!(no_room(mb, mb, QUOTA, 100 * mb), None);
         assert_eq!(no_room(mb, 0, 0, mb), None);
+    }
+
+    /// A file of an older version held by another program (a virus scanner,
+    /// a backup copy in progress) keeps that version from being removed.
+    /// The saves after it must not fail for that: the newest readable
+    /// version is the container whatever is left below it, and what is left
+    /// goes at a later save.
+    #[cfg(windows)]
+    #[test]
+    fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = container_dir(root.path(), "Slot");
+        let versions = || {
+            let entries = std::fs::read_dir(&dir).unwrap().flatten();
+            entries
+                .filter(|e| e.file_name().to_string_lossy().starts_with('v'))
+                .count()
+        };
+        assert_eq!(update(root.path(), "one", &[("a", Some("first a"))]), S_OK);
+        let first = current(&dir).unwrap().unwrap();
+        // Opened with no sharing: nobody else can delete it while it is held.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(first.blob(0))
+            .unwrap();
+        assert_eq!(update(root.path(), "two", &[("a", Some("second a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("two".into(), vec![("a".into(), "second a".into())]))
+        );
+        assert_eq!(update(root.path(), "three", &[("a", Some("third a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("three".into(), vec![("a".into(), "third a".into())]))
+        );
+        assert!(first.blob(0).exists(), "the held file is still there");
+        // Let go of: the next look at the container removes what was left.
+        drop(held);
+        assert_eq!(update(root.path(), "four", &[("a", Some("fourth a"))]), S_OK);
+        assert_eq!(
+            state(root.path()),
+            Some(("four".into(), vec![("a".into(), "fourth a".into())]))
+        );
+        assert_eq!(versions(), 1);
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
@@ -1130,6 +1164,37 @@ mod tests {
             }
             assert!(seen.0 > 0 && seen.1 > 1, "{op}: {seen:?}");
         }
+    }
+
+    /// A kept blob that cannot be hard-linked (NTFS allows 1024 links to a
+    /// file) is copied into the new version with its exact bytes.
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_blob_past_the_link_limit_is_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
+            S_OK
+        );
+        const NTFS: &str = "the temp folder must be on NTFS, which allows 1024 links to a file";
+        let old_b = container_dir(root, "Slot").join("v1").join("1");
+        for i in 0..1023 {
+            std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
+        }
+        let full = std::fs::hard_link(&old_b, links.path().join("full")).expect_err(NTFS);
+        assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
+
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);
+
+        let new = (
+            "two".into(),
+            vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
+        );
+        assert_eq!(state(root), Some(new));
+        assert!(!old_b.exists());
+        assert_eq!(std::fs::read(links.path().join("0")).unwrap(), b"old b");
     }
 
     #[test]

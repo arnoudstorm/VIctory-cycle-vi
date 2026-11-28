@@ -1,67 +1,48 @@
-//! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API (the FidelityFX
-//! SDK's, MIT), served by an upscaler of ours. Opt-in: only with
-//! `VICTORY_FFX_BUILTIN=1` is this module in the registry; without it the
-//! title's own console DLLs run as before.
+//! `amd_fidelityfx_loader_xbox.dll`: the title's FidelityFX API, five
+//! functions over chains of descriptions, each starting with a type id and
+//! the next one's address. With DLSS or frame generation on
+//! (`victory_gpu::streamline`, `VICTORY_DLSS=1`, `VICTORY_FRAMEGEN=1`), the
+//! title's imports of it are bound to the functions here ([`Interpose`]),
+//! which call the title's own DLL for everything except an upscale dispatch
+//! DLSS takes: DLSS then records the upscaling at that place of the title's
+//! command list instead, from the same textures into the same output. With
+//! frame generation alone the title's own upscaling runs and its depth and
+//! motion vectors are noted for the present. Without either switch, or
+//! without Streamline, the imports are bound as before.
 //!
-//! Why: the title's console upscaler (FSR4) builds its passes from console
-//! machine code in `ACCC` parts, which do not translate (no `DXIL` part,
-//! 20 compute programs), so its dispatches are dropped and the output it
-//! should write stays black: the title's final 1920x1080 image is built
-//! from it (`docs/updates/fsr4-black-output.md`). Here the title's
-//! upscaling is answered by [`victory_gpu::external::upscale`], a spatial
-//! (bilinear) upscaling of the colour into the output on the host: the
-//! same picture at the output size, without the temporal reconstruction.
+//! The title's upscaler context stays the title's own (its FidelityFX makes
+//! it), so the title's upscaling runs again on any frame DLSS does not take.
 //!
-//! The API is five functions over chains of descriptions, each starting
-//! with a type id and the next one's address; contexts are opaque
-//! pointers. Structure layouts follow upstream's module (0b35b7f), which
-//! serves the same calls with AMD's PC build instead.
+//! The description layouts are the FidelityFX SDK's API (MIT) as DexNom's fork
+//! reads them (DexNom/VIctory, `crates/victory-hle/src/modules/fidelityfx.rs`,
+//! GPL-3.0-or-later), from which they are ported.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use victory_gpu::object::Object;
+use victory_gpu::streamline::{self, Taken, Upscale, plan::Camera};
+use victory_loader::{ImportResolver, Provenance, Resolution};
+use victory_pe::ImportSymbol;
 
-use crate::{HleModule, hle_export};
-
-/// The switch that puts this module in the registry.
-pub const SWITCH: &str = "VICTORY_FFX_BUILTIN";
+/// The DLL the title imports the API from (it loads the upscaler itself).
+pub const LOADER_DLL: &str = "amd_fidelityfx_loader_xbox.dll";
 
 // Return codes.
 const OK: u32 = 0;
-const UNKNOWN_TYPE: u32 = 2;
-const RUNTIME_ERROR: u32 = 3;
-const NO_PROVIDER: u32 = 4;
 const PARAMETER: u32 = 6;
 
 // Description types.
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
-const QUERY_RATIO: u64 = 0x1_0002;
-const QUERY_RENDER_SIZE: u64 = 0x1_0003;
-const QUERY_JITTER_COUNT: u64 = 0x1_0004;
-const QUERY_JITTER_OFFSET: u64 = 0x1_0005;
-const DISPATCH_REACTIVE_MASK: u64 = 0x1_0006;
-const CONFIGURE_KEY_VALUE: u64 = 0x1_0007;
-const QUERY_MEMORY: u64 = 0x1_0008;
-const GET_VERSIONS: u64 = 4;
-const GET_PROVIDER_VERSION: u64 = 6;
-const CONFIGURE_DEBUG: u64 = 1;
-
-/// The one provider we offer.
-const VERSION_ID: u64 = 0x5649_4354_0001_0000;
-const VERSION_NAME: &[u8] = b"VIctory spatial upscaler 1.0\0";
-
-/// Whether the switch is on (`1`; anything else or unset is off).
-pub fn enabled() -> bool {
-    std::env::var(SWITCH).is_ok_and(|v| v.trim() == "1")
-}
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Header {
     kind: u64,
     next: *mut Header,
@@ -70,7 +51,7 @@ struct Header {
 /// An upscaler context: flags, largest render and output sizes, a message
 /// callback.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct CreateUpscale {
     header: Header,
     flags: u32,
@@ -79,10 +60,10 @@ struct CreateUpscale {
     message: usize,
 }
 
-/// A resource, its description (type, format, width, height, depth, mips,
-/// flags, usage) and the state it is in.
+/// A resource, its description (type, format, sizes, mips, flags, usage)
+/// and the state it is in.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Resource {
     resource: *mut c_void,
     description: [u32; 8],
@@ -90,111 +71,57 @@ struct Resource {
 }
 
 /// One upscaling: the command list, then colour, depth, motion vectors,
-/// exposure, reactive mask, transparency mask and output; then jitter (2
-/// floats), motion-vector scale (2), render size (2), upscale size (2),
-/// sharpening, sharpness, frame time, pre-exposure, reset, camera near,
-/// far and field of view, metres per unit, flags.
+/// exposure, reactive mask, transparency mask and output; jitter,
+/// motion-vector scale, sizes, sharpening, frame time (ms), pre-exposure,
+/// reset, camera and flags. (The C `bool`s are read as bytes.)
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct DispatchUpscale {
     header: Header,
     list: *mut c_void,
     resources: [Resource; 7],
-    rest: [u32; 18],
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    render_size: [u32; 2],
+    upscale_size: [u32; 2],
+    enable_sharpening: u8,
+    sharpness: f32,
+    frame_time_delta: f32,
+    pre_exposure: f32,
+    reset: u8,
+    camera_near: f32,
+    camera_far: f32,
+    camera_fov_angle_vertical: f32,
+    view_space_to_meters_factor: f32,
+    flags: u32,
 }
-
-const COLOUR: usize = 0;
-const MOTION: usize = 2;
-const OUTPUT: usize = 6;
-const NAMES: [&str; 7] = [
-    "colour",
-    "depth",
-    "motion",
-    "exposure",
-    "reactive",
-    "transparency",
-    "output",
-];
 
 const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
 const _: () = assert!(size_of::<Resource>() == 0x30);
 const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
 
-/// The versions a backend offers: count in and out, ids, names.
-#[repr(C)]
-struct GetVersions {
-    header: Header,
-    create_kind: u64,
-    device: *mut c_void,
-    count: *mut u64,
-    ids: *mut u64,
-    names: *mut *const c_char,
-}
+type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
+type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
+/// Configure, query and dispatch.
+type Call = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
 
-#[repr(C)]
-struct ProviderVersion {
-    header: Header,
-    id: u64,
-    name: *const c_char,
-}
+/// The title's own functions, by [`NAMES`].
+static ORIGINALS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+const NAMES: [&str; 5] = ["ffxCreateContext", "ffxDestroyContext", "ffxConfigure", "ffxQuery", "ffxDispatch"];
 
-#[repr(C)]
-struct QueryRatio {
-    header: Header,
-    quality: u32,
-    ratio: *mut f32,
-}
-
-#[repr(C)]
-struct QueryRenderSize {
-    header: Header,
-    display: [u32; 2],
-    quality: u32,
-    width: *mut u32,
-    height: *mut u32,
-}
-
-#[repr(C)]
-struct QueryJitterCount {
-    header: Header,
-    render_width: u32,
-    display_width: u32,
-    count: *mut i32,
-}
-
-#[repr(C)]
-struct QueryJitterOffset {
-    header: Header,
-    index: i32,
-    count: i32,
-    x: *mut f32,
-    y: *mut f32,
-}
-
-#[repr(C)]
-struct QueryMemory {
-    header: Header,
-    usage: *mut [u64; 2],
-}
-
-/// Our context: the sizes the title asked for.
-struct Context {
+/// An upscaler context the title made: its creation flags and largest
+/// sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Created {
+    flags: u32,
     max_render: [u32; 2],
     max_output: [u32; 2],
+    /// Made smaller than asked for the shipping FSR4 (DLSS on): the title's
+    /// own upscaling must not run on it at the size asked.
+    clamped: bool,
 }
 
-/// The FSR quality modes' upscaling ratios: native, quality, balanced,
-/// performance, ultra performance.
-fn ratio(quality: u32) -> f32 {
-    match quality {
-        0 => 1.0,
-        1 => 1.5,
-        2 => 1.7,
-        3 => 2.0,
-        4 => 3.0,
-        _ => 1.0,
-    }
-}
+static CONTEXTS: Mutex<Option<HashMap<usize, Created>>> = Mutex::new(None);
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -203,379 +130,379 @@ macro_rules! once {
     }};
 }
 
-/// Logs a description type we do not answer, the first few times.
-fn unknown(call: &str, kind: u64) {
-    static SAID: AtomicU32 = AtomicU32::new(0);
-    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
-        tracing::warn!(call, kind = format_args!("{kind:#x}"), "FidelityFX (ours): a description type not answered");
+/// Binds the title's imports of [`LOADER_DLL`] to the functions here when
+/// DLSS or frame generation is on, keeping what `inner` binds them to (the
+/// title's own DLL) for them to call; otherwise binds as `inner` does.
+pub struct Interpose<'a> {
+    pub inner: &'a dyn ImportResolver,
+}
+
+impl ImportResolver for Interpose<'_> {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        let found = self.inner.resolve(dll, symbol);
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+            return found;
+        }
+        match (&found, symbol) {
+            (&Resolution::Found { address, .. }, ImportSymbol::Name { name, .. }) => match interpose(name, address) {
+                Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
+                None => found,
+            },
+            _ => found,
+        }
     }
 }
 
-extern "C" fn ffxCreateContext(
-    context: *mut *mut c_void,
-    desc: *mut Header,
-    _memory: *const c_void,
-) -> u32 {
-    if context.is_null() || desc.is_null() {
-        return PARAMETER;
-    }
+/// Keeps `original` as the title's `name` and gives ours, if we have one.
+fn interpose(name: &str, original: usize) -> Option<usize> {
+    let i = NAMES.iter().position(|n| *n == name)?;
+    ORIGINALS[i].store(original, Relaxed);
+    let ours = [
+        ffxCreateContext as *const () as usize,
+        ffxDestroyContext as *const () as usize,
+        ffxConfigure as *const () as usize,
+        ffxQuery as *const () as usize,
+        ffxDispatch as *const () as usize,
+    ][i];
+    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation)");
+    Some(ours)
+}
+
+fn original(i: usize) -> Option<*const ()> {
+    let address = ORIGINALS[i].load(Relaxed);
+    (address != 0).then_some(address as *const ())
+}
+
+fn contexts<T>(f: impl FnOnce(&mut HashMap<usize, Created>) -> T) -> T {
+    let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    f(contexts.get_or_insert_with(HashMap::new))
+}
+
+/// The largest output the title's shipping FSR4 accepts: it carries only the
+/// fixed-resolution quality shader tables of the Series S (1280x720 in,
+/// 1920x1080 out). Other sizes fail the context's creation ("Shipping FSR4
+/// configuration mismatch: maxUpscaleSize must be 1920x1080", "maxRenderSize
+/// must be 1280x720 for a tight fixed-resolution allocation or 1920x1080 for
+/// the legacy allocation"), and the title, which does not look at the result,
+/// divides by zero at its first upscaling (2026-11-26, 4070 SUPER).
+const SHIPPING_MAX_OUTPUT: [u32; 2] = [1920, 1080];
+const SHIPPING_MAX_RENDER: [u32; 2] = [1280, 720];
+
+/// The sizes the title's shipping FSR4 accepts for a context, if `render` and
+/// `output` are not those: (render, output).
+fn shipping_sizes(render: [u32; 2], output: [u32; 2]) -> Option<([u32; 2], [u32; 2])> {
+    ((render, output) != (SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT)).then_some((SHIPPING_MAX_RENDER, SHIPPING_MAX_OUTPUT))
+}
+
+extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
+    let Some(create) = original(0) else { return PARAMETER };
+    // SAFETY: the title's own function, with its arguments.
+    let call = |desc: *mut Header| unsafe { std::mem::transmute::<*const (), Create>(create)(context, desc, memory) };
     // SAFETY: the title passes a chain of descriptions.
-    let kind = unsafe { (*desc).kind };
-    if kind != CREATE_UPSCALE {
-        tracing::warn!(
-            kind = format_args!("{kind:#x}"),
-            "FidelityFX (ours): only the upscaler is offered; another effect was refused"
-        );
-        return NO_PROVIDER;
+    let upscaler = !desc.is_null() && unsafe { (*desc).kind } == CREATE_UPSCALE;
+    if !upscaler {
+        return call(desc);
     }
     // SAFETY: an upscaler description, by its type.
-    let upscale = unsafe { desc.cast::<CreateUpscale>().read() };
-    let ours = Box::new(Context {
-        max_render: upscale.max_render,
-        max_output: upscale.max_output,
-    });
+    let asked = unsafe { desc.cast::<CreateUpscale>().read() };
+    // With DLSS taking the upscalings, the title's own context only has to
+    // exist (for its queries and our bookkeeping): it is made at a size its
+    // shipping tables accept, and DLSS gets the sizes the title asked for.
+    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    let clamped = shipping.is_some();
+    let code = if let Some((render, output)) = shipping {
+        let mut fitted = asked;
+        fitted.max_render = render;
+        fitted.max_output = output;
+        // SAFETY: the title's description, rewritten for the call and put back.
+        unsafe { desc.cast::<CreateUpscale>().write(fitted) };
+        let code = call(desc);
+        // SAFETY: as above.
+        unsafe { desc.cast::<CreateUpscale>().write(asked) };
+        tracing::info!(
+            asked_render = ?asked.max_render,
+            asked_output = ?asked.max_output,
+            made_render = ?fitted.max_render,
+            made_output = ?fitted.max_output,
+            code,
+            "FidelityFX: the title's upscaler made at a size its shipping FSR4 accepts; DLSS upscales to the size asked"
+        );
+        code
+    } else {
+        call(desc)
+    };
+    if code != OK || context.is_null() {
+        // Frame generation without DLSS leaves the upscaling to the title's
+        // own FidelityFX, which is made for the Series S sizes only.
+        if code != OK && !streamline::upscaling() {
+            tracing::error!(
+                code,
+                max_render = ?asked.max_render,
+                max_output = ?asked.max_output,
+                "FidelityFX: the title's own upscaler was not made at these sizes (its shipping FSR4 takes 1280x720 or 1920x1080 in, 1920x1080 out): with frame generation at another output size, set VICTORY_DLSS=1 as well; the title fails at its first upscaling without an upscaler"
+            );
+        }
+        return code;
+    }
+    // SAFETY: the context was made.
+    let handle = unsafe { *context } as usize;
+    let created = Created { flags: asked.flags, max_render: asked.max_render, max_output: asked.max_output, clamped };
     tracing::info!(
-        render = ?upscale.max_render,
-        output = ?upscale.max_output,
-        flags = format_args!("{:#x}", upscale.flags),
-        "FidelityFX (ours, VICTORY_FFX_BUILTIN): upscaler context made; upscalings are spatial (bilinear) on the host"
+        context = format_args!("{handle:#x}"),
+        flags = format_args!("{:#x}", created.flags),
+        max_render = ?created.max_render,
+        max_output = ?created.max_output,
+        "FidelityFX: the title made its upscaler"
     );
-    // SAFETY: the title's out pointer.
-    unsafe { *context = Box::into_raw(ours).cast() };
-    OK
+    contexts(|c| c.insert(handle, created));
+    code
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_void) -> u32 {
-    if context.is_null() {
-        return PARAMETER;
-    }
-    // SAFETY: the title passes the context we made, once.
-    unsafe {
-        let ours = (*context).cast::<Context>();
-        if !ours.is_null() {
-            drop(Box::from_raw(ours));
+extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    let Some(destroy) = original(1) else { return PARAMETER };
+    if !context.is_null() {
+        // SAFETY: the title passes its context.
+        let handle = unsafe { *context } as usize;
+        if contexts(|c| c.remove(&handle)).is_some() {
+            streamline::upscaler_destroyed(handle);
         }
-        *context = std::ptr::null_mut();
     }
-    OK
+    // SAFETY: the title's own function, with its arguments.
+    unsafe { std::mem::transmute::<*const (), Destroy>(destroy)(context, memory) }
 }
 
-extern "C" fn ffxConfigure(_context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    if desc.is_null() {
-        return PARAMETER;
-    }
-    // SAFETY: the title passes a description.
-    let kind = unsafe { (*desc).kind };
-    match kind {
-        // Settings we have no use for.
-        CONFIGURE_KEY_VALUE | CONFIGURE_DEBUG => OK,
-        _ => {
-            unknown("configure", kind);
-            OK
-        }
-    }
+extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    let Some(configure) = original(2) else { return PARAMETER };
+    // SAFETY: the title's own function, with its arguments.
+    unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    if desc.is_null() {
-        return PARAMETER;
-    }
-    // SAFETY: the title passes a description of the type its header names;
-    // out pointers are the title's (null ones are skipped).
-    unsafe {
-        match (*desc).kind {
-            GET_VERSIONS => {
-                let q = &mut *desc.cast::<GetVersions>();
-                if let Some(count) = q.count.as_mut() {
-                    if !q.ids.is_null() && *count >= 1 {
-                        *q.ids = VERSION_ID;
-                    }
-                    if !q.names.is_null() && *count >= 1 {
-                        *q.names = VERSION_NAME.as_ptr().cast();
-                    }
-                    *count = 1;
-                }
-                OK
-            }
-            GET_PROVIDER_VERSION => {
-                let q = &mut *desc.cast::<ProviderVersion>();
-                q.id = VERSION_ID;
-                q.name = VERSION_NAME.as_ptr().cast();
-                OK
-            }
-            QUERY_RATIO => {
-                let q = &*desc.cast::<QueryRatio>();
-                if let Some(r) = q.ratio.as_mut() {
-                    *r = ratio(q.quality);
-                }
-                OK
-            }
-            QUERY_RENDER_SIZE => {
-                let q = &*desc.cast::<QueryRenderSize>();
-                let r = ratio(q.quality);
-                if let Some(w) = q.width.as_mut() {
-                    *w = (q.display[0] as f32 / r) as u32;
-                }
-                if let Some(h) = q.height.as_mut() {
-                    *h = (q.display[1] as f32 / r) as u32;
-                }
-                OK
-            }
-            // No history: the camera need not move between frames.
-            QUERY_JITTER_COUNT => {
-                let q = &*desc.cast::<QueryJitterCount>();
-                if let Some(c) = q.count.as_mut() {
-                    *c = 1;
-                }
-                OK
-            }
-            QUERY_JITTER_OFFSET => {
-                let q = &*desc.cast::<QueryJitterOffset>();
-                if let Some(x) = q.x.as_mut() {
-                    *x = 0.0;
-                }
-                if let Some(y) = q.y.as_mut() {
-                    *y = 0.0;
-                }
-                OK
-            }
-            QUERY_MEMORY => {
-                let q = &*desc.cast::<QueryMemory>();
-                if let Some(u) = q.usage.as_mut() {
-                    *u = [0, 0];
-                }
-                OK
-            }
-            kind => {
-                let _ = context;
-                unknown("query", kind);
-                UNKNOWN_TYPE
-            }
+    let Some(query) = original(3) else { return PARAMETER };
+    if !desc.is_null() {
+        // SAFETY: the title passes a description.
+        let kind = unsafe { (*desc).kind };
+        static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&kind) && seen.len() < 32 {
+            seen.push(kind);
+            tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind (answered by its own DLL)");
         }
     }
+    // SAFETY: the title's own function, with its arguments.
+    unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    if desc.is_null() {
-        return PARAMETER;
+    let Some(dispatch) = original(4) else { return PARAMETER };
+    // SAFETY: the title's own function, with its arguments.
+    let own = || unsafe { std::mem::transmute::<*const (), Call>(dispatch)(context, desc) };
+    if context.is_null() || desc.is_null() {
+        return own();
     }
-    // SAFETY: the title passes a description.
-    let kind = unsafe { (*desc).kind };
-    match kind {
-        DISPATCH_UPSCALE => {}
-        // Nothing of ours reads a reactive mask.
-        DISPATCH_REACTIVE_MASK => return OK,
-        _ => {
-            unknown("dispatch", kind);
-            return UNKNOWN_TYPE;
-        }
+    // SAFETY: the title passes a description and its context.
+    let (kind, handle) = unsafe { ((*desc).kind, *context as usize) };
+    if kind != DISPATCH_UPSCALE {
+        return own();
     }
+    let Some(created) = contexts(|c| c.get(&handle).copied()) else {
+        once!(warn, "FidelityFX: an upscale dispatch on a context we did not see made; the title's own runs");
+        return own();
+    };
     // SAFETY: an upscaling, by its type.
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
-    let render = [d.rest[4], d.rest[5]];
-    let size = [d.rest[6], d.rest[7]];
-    static DISPATCHES: AtomicU32 = AtomicU32::new(0);
-    let n = DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 3 || n.is_power_of_two() {
-        let resources: Vec<String> = d
-            .resources
-            .iter()
-            .zip(NAMES)
-            .map(|(r, name)| {
-                let host = victory_gpu::external::describe(r.resource.cast::<Object>())
-                    .unwrap_or_else(|| "no host texture".into());
-                format!(
-                    "{name} {:p} ({}x{} format {} state {:#x}; host {host})",
-                    r.resource, r.description[2], r.description[3], r.description[1], r.state
-                )
-            })
-            .collect();
-        // SAFETY: our context, if the title passes one.
-        let sizes = unsafe { context.as_ref().and_then(|c| c.cast::<Context>().as_ref()) }
-            .map(|c| (c.max_render, c.max_output));
-        tracing::info!(
-            dispatch = n,
-            ?render,
-            ?size,
-            context = ?sizes,
-            jitter = ?[f32::from_bits(d.rest[0]), f32::from_bits(d.rest[1])],
-            reset = d.rest[12],
-            "FidelityFX (ours): upscaling {}",
-            resources.join(", ")
-        );
-    }
-    let (colour, output) = (d.resources[COLOUR].resource, d.resources[OUTPUT].resource);
-    if colour.is_null() || output.is_null() {
-        once!(warn, "FidelityFX (ours): an upscaling without colour or output; nothing done");
-        return PARAMETER;
-    }
-    let motion = victory_gpu::external::Motion {
-        texture: d.resources[MOTION].resource.cast::<Object>().cast_const(),
-        scale: [f32::from_bits(d.rest[2]), f32::from_bits(d.rest[3])],
-        reset: d.rest[12] != 0,
-    };
-    if n <= 3 {
-        tracing::info!(dispatch = n, scale = ?motion.scale, "FidelityFX (ours): motion-vector scale");
-    }
-    match victory_gpu::external::upscale_with(
-        d.list.cast::<Object>().cast_const(),
-        colour.cast::<Object>().cast_const(),
-        output.cast::<Object>().cast_const(),
-        render,
-        size,
-        Some(motion),
-    ) {
-        Ok(()) => OK,
-        Err(why) => {
-            static SAID: AtomicU32 = AtomicU32::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::warn!("FidelityFX (ours): the upscaling was not recorded: {why}");
-            }
-            RUNTIME_ERROR
+    first_dispatch(&d, &created);
+    let up = upscale(&d, &created, handle);
+    match streamline::upscale(&up) {
+        Taken::Dlss => OK,
+        Taken::Noted => own(),
+        Taken::No(why) if created.clamped => {
+            // The title's FidelityFX on a context made for 1080p at the
+            // output size asked would read past its tables: no upscaling
+            // this frame (the output keeps the last one) rather than that.
+            refused(why);
+            once!(warn, "FidelityFX: DLSS did not take an upscaling on a context made smaller than asked; none ran");
+            OK
+        }
+        Taken::No(why) => {
+            streamline::forwarded();
+            refused(why);
+            own()
         }
     }
 }
 
-pub(crate) fn module() -> HleModule {
-    HleModule {
-        name: "fidelityfx",
-        dlls: &["amd_fidelityfx_loader_xbox.dll"],
-        exports: vec![
-            hle_export!(ffxConfigure),
-            hle_export!(ffxCreateContext),
-            hle_export!(ffxDestroyContext),
-            hle_export!(ffxDispatch),
-            hle_export!(ffxQuery),
-        ],
+/// Each reason the title's own upscaling ran instead, once.
+fn refused(why: &'static str) {
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&why) {
+        seen.push(why);
+        tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");
+    }
+}
+
+/// The first upscale dispatch, all of it.
+fn first_dispatch(d: &DispatchUpscale, created: &Created) {
+    once!(
+        info,
+        render = ?d.render_size,
+        output = ?d.upscale_size,
+        max_render = ?created.max_render,
+        max_output = ?created.max_output,
+        create_flags = format_args!("{:#x}", created.flags),
+        flags = format_args!("{:#x}", d.flags),
+        jitter = ?d.jitter,
+        motion_vector_scale = ?d.motion_scale,
+        near = d.camera_near,
+        far = d.camera_far,
+        fov = d.camera_fov_angle_vertical,
+        frame_ms = d.frame_time_delta,
+        pre_exposure = d.pre_exposure,
+        reset = d.reset != 0,
+        sharpening = d.enable_sharpening != 0,
+        resources = ?d.resources.iter().map(|r| (r.resource as usize != 0, r.description[1], r.description[2], r.description[3], r.state)).collect::<Vec<_>>(),
+        "FidelityFX: the title's first upscale dispatch (resources: present, format, width, height, state)"
+    );
+}
+
+/// An upscaling in `victory_gpu::streamline`'s terms. The output size is the
+/// context's largest when the dispatch names none (as FidelityFX reads it).
+fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
+    let output = if d.upscale_size == [0, 0] { created.max_output } else { d.upscale_size };
+    Upscale {
+        context,
+        list: d.list.cast::<Object>().cast_const(),
+        resources: d.resources.map(|r| (r.resource.cast::<Object>().cast_const(), r.state)),
+        camera: Camera {
+            jitter: d.jitter,
+            motion_scale: d.motion_scale,
+            render: d.render_size,
+            output,
+            near: d.camera_near,
+            far: d.camera_far,
+            fov_y: d.camera_fov_angle_vertical,
+            reset: d.reset != 0,
+            flags: created.flags,
+        },
+        pre_exposure: d.pre_exposure,
+        frame_ms: d.frame_time_delta,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::offset_of;
     use std::ptr::null_mut;
 
-    fn header(kind: u64) -> Header {
-        Header {
-            kind,
-            next: null_mut(),
+    #[test]
+    fn descriptions_lay_out_as_the_sdk() {
+        assert_eq!(offset_of!(CreateUpscale, flags), 0x10);
+        assert_eq!(offset_of!(CreateUpscale, max_output), 0x1c);
+        assert_eq!(offset_of!(Resource, state), 0x28);
+        assert_eq!(offset_of!(DispatchUpscale, list), 0x10);
+        assert_eq!(offset_of!(DispatchUpscale, resources), 0x18);
+        assert_eq!(offset_of!(DispatchUpscale, jitter), 0x168);
+        assert_eq!(offset_of!(DispatchUpscale, render_size), 0x178);
+        assert_eq!(offset_of!(DispatchUpscale, upscale_size), 0x180);
+        assert_eq!(offset_of!(DispatchUpscale, enable_sharpening), 0x188);
+        assert_eq!(offset_of!(DispatchUpscale, frame_time_delta), 0x190);
+        assert_eq!(offset_of!(DispatchUpscale, reset), 0x198);
+        assert_eq!(offset_of!(DispatchUpscale, camera_near), 0x19c);
+        assert_eq!(offset_of!(DispatchUpscale, flags), 0x1ac);
+    }
+
+    fn resource(at: usize, state: u32) -> Resource {
+        Resource { resource: at as *mut c_void, description: [1, 10, 2560, 1440, 1, 1, 0, 0], state }
+    }
+
+    fn dispatch(output: [u32; 2]) -> DispatchUpscale {
+        DispatchUpscale {
+            header: Header { kind: DISPATCH_UPSCALE, next: null_mut() },
+            list: 0x1000 as *mut c_void,
+            resources: [
+                resource(0x10, 0xc),
+                resource(0x20, 0xc),
+                resource(0x30, 0xc),
+                resource(0, 0),
+                resource(0x50, 0xc),
+                resource(0, 0),
+                resource(0x70, 0x2),
+            ],
+            jitter: [0.25, -0.125],
+            motion_scale: [1706.0, 960.0],
+            render_size: [1706, 960],
+            upscale_size: output,
+            enable_sharpening: 0,
+            sharpness: 0.0,
+            frame_time_delta: 33.3,
+            pre_exposure: 1.5,
+            reset: 1,
+            camera_near: 0.1,
+            camera_far: 5000.0,
+            camera_fov_angle_vertical: 0.9,
+            view_space_to_meters_factor: 1.0,
+            flags: 0,
         }
     }
 
+    /// A dispatch reads as the upscaling it names; without an output size
+    /// the context's largest is the output.
     #[test]
-    fn a_context_is_made_and_destroyed() {
-        let mut create = CreateUpscale {
-            header: header(CREATE_UPSCALE),
-            flags: 0,
-            max_render: [1280, 720],
-            max_output: [1920, 1080],
-            message: 0,
-        };
-        let mut context = null_mut();
-        assert_eq!(ffxCreateContext(&mut context, &mut create.header, std::ptr::null()), OK);
-        assert!(!context.is_null());
-        // SAFETY: the context just made.
-        let c = unsafe { &*context.cast::<Context>() };
-        assert_eq!((c.max_render, c.max_output), ([1280, 720], [1920, 1080]));
-        assert_eq!(ffxDestroyContext(&mut context, std::ptr::null()), OK);
-        assert!(context.is_null());
+    fn a_dispatch_reads_as_its_upscaling() {
+        let created = Created { flags: 0x29, max_render: [2560, 1440], max_output: [2560, 1440], clamped: false };
+        let up = upscale(&dispatch([2560, 1440]), &created, 0xabc);
+        assert_eq!(up.context, 0xabc);
+        assert_eq!(up.list as usize, 0x1000);
+        assert_eq!(up.resources[streamline::COLOUR], (0x10 as *const Object, 0xc));
+        assert_eq!(up.resources[streamline::EXPOSURE].0 as usize, 0);
+        assert_eq!(up.resources[streamline::OUTPUT], (0x70 as *const Object, 0x2));
+        assert_eq!(up.camera.render, [1706, 960]);
+        assert_eq!(up.camera.output, [2560, 1440]);
+        assert_eq!(up.camera.flags, 0x29);
+        assert!(up.camera.reset && up.camera.depth_inverted());
+        assert_eq!((up.pre_exposure, up.frame_ms), (1.5, 33.3));
+        let up = upscale(&dispatch([0, 0]), &Created { max_output: [1920, 1080], ..created }, 0);
+        assert_eq!(up.camera.output, [1920, 1080]);
     }
 
+    /// A context at other sizes than the shipping FSR4's is made at those
+    /// (1280x720 in, 1920x1080 out); one at them is left as it is.
     #[test]
-    fn other_effects_are_refused() {
-        let mut frame_generation = header(0x2_0000);
-        let mut context = null_mut();
+    fn contexts_are_made_at_the_shipping_sizes() {
+        let shipping = Some(([1280, 720], [1920, 1080]));
+        assert_eq!(shipping_sizes([1706, 960], [2560, 1440]), shipping);
+        assert_eq!(shipping_sizes([2560, 1440], [2560, 1440]), shipping);
+        assert_eq!(shipping_sizes([1280, 720], [2560, 1440]), shipping);
+        assert_eq!(shipping_sizes([1280, 720], [1920, 1080]), None);
+    }
+
+    struct Fixed;
+    impl ImportResolver for Fixed {
+        fn resolve(&self, dll: &str, _: &ImportSymbol) -> Resolution {
+            if dll.eq_ignore_ascii_case(LOADER_DLL) {
+                Resolution::Found { address: 0x1234, provenance: Provenance::Title }
+            } else {
+                Resolution::Missing
+            }
+        }
+    }
+
+    /// Without Streamline the title's imports bind as before; the names we
+    /// serve are the API's five.
+    #[test]
+    fn without_streamline_the_titles_own_binds() {
+        let name = |n: &str| ImportSymbol::Name { hint: 0, name: n.into() };
+        let interposed = Interpose { inner: &Fixed };
         assert_eq!(
-            ffxCreateContext(&mut context, &mut frame_generation, std::ptr::null()),
-            NO_PROVIDER
+            interposed.resolve("AMD_FIDELITYFX_LOADER_XBOX.DLL", &name("ffxDispatch")),
+            Resolution::Found { address: 0x1234, provenance: Provenance::Title }
         );
-        assert!(context.is_null());
-    }
-
-    #[test]
-    fn one_version_is_offered() {
-        let mut count = 0u64;
-        let mut q = GetVersions {
-            header: header(GET_VERSIONS),
-            create_kind: CREATE_UPSCALE,
-            device: null_mut(),
-            count: &mut count,
-            ids: null_mut(),
-            names: null_mut(),
-        };
-        assert_eq!(ffxQuery(null_mut(), &mut q.header), OK);
-        assert_eq!(count, 1);
-        let mut id = 0u64;
-        let mut name = std::ptr::null::<c_char>();
-        q.ids = &mut id;
-        q.names = &mut name;
-        assert_eq!(ffxQuery(null_mut(), &mut q.header), OK);
-        assert_eq!(id, VERSION_ID);
-        // SAFETY: our NUL-terminated name.
-        let text = unsafe { std::ffi::CStr::from_ptr(name) };
-        assert!(text.to_str().unwrap().contains("VIctory"));
-    }
-
-    #[test]
-    fn quality_modes_give_fsr_render_sizes_and_no_jitter() {
-        let (mut w, mut h) = (0u32, 0u32);
-        let mut q = QueryRenderSize {
-            header: header(QUERY_RENDER_SIZE),
-            display: [1920, 1080],
-            quality: 1,
-            width: &mut w,
-            height: &mut h,
-        };
-        assert_eq!(ffxQuery(null_mut(), &mut q.header), OK);
-        assert_eq!((w, h), (1280, 720));
-        let mut count = 0i32;
-        let mut j = QueryJitterCount {
-            header: header(QUERY_JITTER_COUNT),
-            render_width: 1280,
-            display_width: 1920,
-            count: &mut count,
-        };
-        assert_eq!(ffxQuery(null_mut(), &mut j.header), OK);
-        assert_eq!(count, 1);
-        let (mut x, mut y) = (1.0f32, 1.0f32);
-        let mut o = QueryJitterOffset {
-            header: header(QUERY_JITTER_OFFSET),
-            index: 3,
-            count: 1,
-            x: &mut x,
-            y: &mut y,
-        };
-        assert_eq!(ffxQuery(null_mut(), &mut o.header), OK);
-        assert_eq!((x, y), (0.0, 0.0));
-    }
-
-    #[test]
-    fn an_upscaling_without_textures_is_refused() {
-        let empty = Resource {
-            resource: null_mut(),
-            description: [0; 8],
-            state: 0,
-        };
-        let mut d = DispatchUpscale {
-            header: header(DISPATCH_UPSCALE),
-            list: null_mut(),
-            resources: [empty; 7],
-            rest: [0; 18],
-        };
-        assert_eq!(ffxDispatch(null_mut(), &mut d.header), PARAMETER);
-        let mut unknown = header(0x7_0000);
-        assert_eq!(ffxDispatch(null_mut(), &mut unknown), UNKNOWN_TYPE);
-    }
-
-    #[test]
-    fn the_module_serves_the_loader_with_the_five_functions() {
-        let m = module();
-        assert!(m.serves("AMD_FidelityFX_Loader_Xbox.dll"));
-        let mut names: Vec<_> = m.exports.iter().map(|e| e.name).collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            ["ffxConfigure", "ffxCreateContext", "ffxDestroyContext", "ffxDispatch", "ffxQuery"]
-        );
+        assert_eq!(interposed.resolve("other.dll", &name("ffxDispatch")), Resolution::Missing);
+        assert_eq!(interpose("ffxGetVersion", 1), None);
+        assert!(interpose("ffxQuery", 0x5678).is_some());
+        assert_eq!(original(3), Some(0x5678 as *const ()));
+        ORIGINALS[3].store(0, Relaxed);
     }
 }

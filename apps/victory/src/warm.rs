@@ -14,9 +14,12 @@ use victory_hle::known_pipelines as known;
 
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
-const AT_ONCE: usize = 200;
+const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
+
+/// As the runs count one that takes long.
+const SLOW_MS: f64 = 1000.0;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -29,8 +32,24 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         return make(&dir, &these);
     }
     let began = Instant::now();
+    // (A first preload on a PC no run has written pipelines down on yet: none known.)
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    let fingerprint = known::fingerprint();
+    // The driver keeps what is made here by program path and card: made by
+    // another copy of this program, or on the other card of a PC with two, a
+    // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
+    // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
+    // the picture where the 5070 had not made a pipeline yet).
+    let fingerprint = {
+        let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+        let mut h = blake3::Hasher::new();
+        h.update(known::fingerprint().as_bytes());
+        h.update(program.as_bytes());
+        h.update(card.as_bytes());
+        (h.finalize().to_hex()[..16].to_owned(), card)
+    };
+    let (fingerprint, card) = fingerprint;
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
@@ -47,19 +66,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first.
+    // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
             (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), n));
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {jobs} processes",
         keys.len(),
         done.len(),
         bad.len(),
@@ -69,6 +88,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+    // (Read back by the runs: these are made beside the others, not before.)
+    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
@@ -77,6 +98,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                     let mut rest = chunk;
                     while !rest.is_empty() {
                         let (made, ended) = child(rest, |n, ms, there| {
+                            if ms >= SLOW_MS {
+                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                            }
                             let mut state = lock(&state);
                             state.0.push(ms);
                             state.1 += usize::from(!there);
@@ -85,7 +109,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            // One with no host pipeline was left out (a
+                            // pipeline the run's switches leave out, such as
+                            // `CS_RaytracingResolve` without the structure
+                            // builder) or refused: not done, so that a warm
+                            // with other switches still makes it.
+                            if there {
+                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            }
                         });
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
@@ -116,30 +147,62 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
-    println!("waited {:.1} s in all for available RAM before starting processes", WAITED_MS.load(Ordering::Relaxed) as f64 / 1e3);
     Ok(())
 }
 
-/// Available RAM below which no further process starts, in bytes:
-/// `VICTORY_WARM_MIN_AVAIL_MB` (2048 unless set; 0: no floor). Each process
-/// holds translations and the driver's compiler; on a 16 GB laptop whose
-/// card shares the RAM, several at once can take what the system needs.
-fn min_avail() -> u64 {
-    std::env::var("VICTORY_WARM_MIN_AVAIL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048) << 20
-}
-
-/// Waits while available RAM is under [`min_avail`] (counted in [`WAITED_MS`]).
-fn wait_for_room() {
-    let floor = min_avail();
+/// `victory preload`'s last step: the pipelines a run makes while it loads
+/// (the early list) and those that take a second or more, made again in this
+/// process and stored in the host pipeline library the runs load at their
+/// start. `run` made them in processes of their own first, so the driver has
+/// them and they come quickly; those that ended a process are left out. Not
+/// all the known ones: one process holding the compiler's memory for 88,000
+/// pipelines is what `AT_ONCE` keeps `run` from.
+pub fn into_library(jobs: Option<usize>) -> Result<()> {
+    let dir = folder()?;
+    let cfg = victory_core::Config::load()?;
+    known::use_library(cfg.cache_subdir("shaders")?);
+    let keys = known::keys(&dir);
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+    let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
+    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let early: HashSet<&str> = early.lines().collect();
+    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
+    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
-    while floor != 0 && known::available_ram().is_some_and(|a| a < floor) {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    WAITED_MS.fetch_add(began.elapsed().as_millis() as usize, Ordering::Relaxed);
+    let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
+            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            s.spawn(move || {
+                known::make(dir, &these, |_, came| {
+                    let Some((_, there)) = came else { return };
+                    made.fetch_add(usize::from(there), Ordering::Relaxed);
+                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_multiple_of(500) {
+                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
+                    }
+                });
+            });
+        }
+    });
+    known::keep_library();
+    println!(
+        "{} of {} in the pipeline library in {:.0} s",
+        made.load(Ordering::Relaxed),
+        all.len(),
+        began.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
-
-/// Milliseconds processes waited for RAM before they started.
-static WAITED_MS: AtomicUsize = AtomicUsize::new(0);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -147,7 +210,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
 fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
-    wait_for_room();
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
@@ -210,11 +272,14 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
-        let _ = match came {
+        let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
         };
-        let _ = out.flush();
+        if told.and_then(|()| out.flush()).is_err() {
+            // Whoever asked is gone.
+            std::process::exit(1);
+        }
     });
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();

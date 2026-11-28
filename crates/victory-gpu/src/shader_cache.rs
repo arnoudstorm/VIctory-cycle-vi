@@ -1,8 +1,7 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the VIctory build
-//! that translated it (a fingerprint of the translator sources and cache
-//! encoding), so a changed translator never serves an old translation while
-//! unrelated runtime rebuilds keep the cache warm. Entries go through
+//! cache folder, keyed by the container's content and by the translator
+//! (the BLAKE3 of its sources) and its settings, so a changed translator
+//! never serves an old translation. Entries go through
 //! `victory-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -25,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -33,75 +34,21 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
-/// Offline (`victory prewarm-shaders`): fills the shader cache in `dir`
-/// with the translations of `containers`, under the key a run on this
-/// PC would use. The card's widest wave and its view heap limit are asked
-/// of a device on the default adapter, as the runtime's host asks them;
-/// the translation switches (`VICTORY_SHADER_LOOP_LIMIT`,
-/// `VICTORY_F16_NEAREST`, ...) come from the environment, as at run time,
-/// so the tool must run with the launcher's values. `jobs` workers.
-/// Returns (found in the cache, translated now, failed).
-#[cfg(windows)]
-pub fn prewarm(dir: PathBuf, containers: &[Vec<u8>], jobs: usize) -> windows::core::Result<(u64, u64, u64)> {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-    use windows::Win32::Graphics::Direct3D12::*;
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain device creation and a feature query into a local.
-    unsafe {
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-        }
-        let views = crate::descriptor::host::view_limit_on(&device);
-        victory_shader::emit::set_view_heap_limit(views - 1);
-        tracing::info!(waves = o1.WaveLaneCountMax, views, "shader cache fill: keyed as for this card");
-    }
-    use_shader_cache(dir);
-    let Some(cache) = CACHE.get() else {
-        return Err(windows::core::Error::empty());
-    };
-    let key = build();
-    let failed = AtomicU64::new(0);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let (hits, misses) = counts();
-    std::thread::scope(|s| {
-        for _ in 0..jobs.max(1) {
-            s.spawn(|| {
-                while let Some(c) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-                    if cached(cache, key, c, translate).is_err() {
-                        failed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-    });
-    let (h, m) = counts();
-    Ok((h - hits, m - misses, failed.into_inner()))
-}
-
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies the translator: a build-time fingerprint of
-/// `victory-shader`, this cache encoding and their locked dependencies,
-/// plus the translation settings used at run time. Unrelated application
-/// and GPU changes therefore keep the shader cache warm, while any change
-/// that can affect DXIL still gets a new namespace.
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let mut bytes = env!("VICTORY_SHADER_TRANSLATOR_FINGERPRINT")
-            .as_bytes()
-            .to_vec();
-        bytes.push(u8::from(cfg!(feature = "diagnostics")));
+/// What identifies a translation beside its container: the translator
+/// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
+/// what it was told of the host. Not our executable: a rebuild of anything
+/// else used to translate every shader again.
+fn build() -> [u8; 32] {
+    // The view heap's null slot differs by host GPU: a translation cached
+    // without the clamp must not be served (`host_settings` below).
+    crate::descriptor::host::probe_view_limit();
+    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
+    let fixed = FIXED.get_or_init(|| {
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -109,19 +56,31 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
-        // So is the view heap's null slot (it differs by host GPU): a
-        // translation cached without the clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        bytes.extend_from_slice(&victory_shader::emit::view_heap_limit().to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program.
+        // So are the switches that pick the form of a wave64 program:
+        // without them here a run with `VICTORY_WAVE_WIDE=0` was
+        // served the translations an earlier run of the same
+        // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
+            "VICTORY_WAVE_LOCAL",
             "VICTORY_F16_NEAREST",
+            "VICTORY_FILTER_3D",
+            "VICTORY_HELPER_OWN",
+            "VICTORY_FIRSTLANE_OWN",
+            "VICTORY_FIRST_HALF",
+            "VICTORY_STRICT_JOINS",
+            "VICTORY_MESH_OUTPUT_STRICT",
+            "VICTORY_BVH_FENCES",
+            "VICTORY_BVH_BOUNDS",
+            "VICTORY_THREAD_TICKET",
+            "VICTORY_LDS_LOOP_ATOMICS",
+            "VICTORY_LDS_BOUNDS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -130,25 +89,57 @@ fn build() -> &'static [u8; 32] {
             }
             bytes.push(0);
         }
+        // So is whether pixel programs keep the console's early depth test
+        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
+        // translations cached without it are still served without it.
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        *blake3::hash(&bytes).as_bytes()
-    })
+        bytes
+    });
+    let mut hash = blake3::Hasher::new();
+    hash.update(fixed);
+    for value in victory_shader::emit::host_settings() {
+        hash.update(&value.to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
 }
 
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
-    *build()
+    build()
+}
+
+/// Puts the translation of `container` into the cache before any title asks
+/// for it (`victory shaders`): whether it was there already, or why it does
+/// not translate. The host is opened first, as a run does: what the card
+/// can do decides the form of some programs.
+pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    let _ = crate::host::host();
+    let misses = MISSES.load(Ordering::Relaxed);
+    host_shader(container)?;
+    // (Counts other threads' misses too: the caller only adds them up.)
+    Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, build(), container, translate),
+    let shader = match CACHE.get() {
+        Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
-    }
+    }?;
+    // Its static samplers into the list every process makes them from.
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build and the container in, the

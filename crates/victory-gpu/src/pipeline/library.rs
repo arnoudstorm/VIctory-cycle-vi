@@ -72,51 +72,6 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
-/// Pipelines made although the library holds their name: the load was
-/// refused (the stored description differs) and so was the store.
-pub(crate) static REMADE: AtomicU64 = AtomicU64::new(0);
-/// Library loads and driver creates by kind (`[graphics, compute]`), and
-/// the microseconds they took, for the lines that report the library.
-pub(crate) static LOADS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-pub(crate) static LOAD_US: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-pub(crate) static CREATES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-pub(crate) static CREATE_US: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// Loads the library refused (misses: the pipeline is created instead).
-pub(crate) static MISSES: AtomicU64 = AtomicU64::new(0);
-/// Times a worker put aside a pipeline the library did not hold because
-/// another thread was already at the compile gate ([`room_to_compile`]).
-pub(crate) static DEFERRED: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-    /// Whether this thread may put a pipeline that needs a held-back
-    /// compile aside instead of waiting at the gate (the pipeline workers).
-    static MAY_DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether this thread's pipeline was put aside so.
-    static DEFERRED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether the pipeline this thread makes is a compute pipeline.
-    static COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Lets this thread put pipelines aside rather than wait at the compile gate.
-pub(crate) fn may_defer(on: bool) {
-    MAY_DEFER.set(on);
-}
-
-/// Whether this thread's pipeline was put aside since the last call (and
-/// forgets it): such a pipeline is not refused, it is made later.
-pub(crate) fn take_deferred() -> bool {
-    DEFERRED_HERE.replace(false)
-}
-
-/// Whether this thread's pipeline has been put aside (not cleared).
-pub(crate) fn deferred() -> bool {
-    DEFERRED_HERE.get()
-}
-
-/// Says whether the pipeline this thread makes next is a compute pipeline.
-pub(crate) fn kind(compute: bool) {
-    COMPUTE.set(compute);
-}
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -300,6 +255,55 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the pipeline this thread makes has static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pipelines this thread makes while the guard lives have static
+/// samplers (`samplers`): they are made, never loaded from or stored in the
+/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+///
+/// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
+/// table of its own and puts their places in that table into the compiled
+/// pipeline. A pipeline loaded from the library in another process keeps the
+/// places of the process that stored it; where that process made other
+/// static samplers first, they are other samplers. Measured
+/// (`examples/lut3d_probe.rs`): a pipeline whose root signature has a point,
+/// a linear and a trilinear sampler, stored, then loaded in a process that
+/// made ten other static samplers before its own, sampled a 3D table
+/// through the linear one unfiltered (every result a table entry); made in
+/// that process instead, filtered. In the title, PS_CompositeNMB loaded so
+/// read its colour-grading tables unfiltered: posterized light in steps of
+/// 0.44 stops with green and magenta fringes (2026-11-26 runs; made in the
+/// run, the image was smooth). Every loaded pipeline with static samplers
+/// may read through another one's: other filters, address modes, levels
+/// and comparisons.
+/// shortcut: they are compiled every run (the driver's own cache on disk
+/// makes that quick); a fixed order of static samplers made before any
+/// pipeline would let the library keep them again.
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+}
+
+/// While it lives, the pipelines this thread makes skip the library if they
+/// have static samplers ([`with_static_samplers`]); the setting before it
+/// comes back when it is dropped.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
+/// loaded from and stored in the library too, as before.
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+    })
 }
 
 /// Names the pipeline this thread makes next.
@@ -485,7 +489,7 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
-const EARLY_MAX: usize = 8192;
+const EARLY_MAX: usize = 100_000;
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -502,14 +506,33 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// vkd3d-proton refuses a zero-length blob whose pointer is not null; a Rust
+/// empty slice's pointer never is.
+fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
+    if bytes.is_empty() {
+        return std::ptr::null();
+    }
+    bytes.as_ptr().cast()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+        let pointer = null_when_empty(bytes);
+        let mut library: Option<ID3D12PipelineLibrary> = None;
         // SAFETY: the bytes outlive the library (kept beside it).
         unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                Interface::as_raw(device),
+                pointer,
+                bytes.len(),
+                &ID3D12PipelineLibrary::IID,
+                (&raw mut library).cast(),
+            )
+            .ok()?;
         }
+        library.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?.cast()
     };
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
@@ -565,21 +588,17 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let at = usize::from(COMPUTE.get());
-    let Some(library) = library() else {
-        if defer_compile() {
-            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_000Au32 as i32)));
-        }
+    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         let _room = room_to_compile();
-        return timed(&CREATES[at], &CREATE_US[at], create);
+        return create();
     };
     let began = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
-        timed(&LOADS[at], &LOAD_US[at], || load(&library.library, PCWSTR(wide.as_ptr())))
+        load(&library.library, PCWSTR(wide.as_ptr()))
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -595,15 +614,11 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    if defer_compile() {
-        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_000Au32 as i32)));
-    }
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _room = room_to_compile();
         let _call = call("make", name);
-        timed(&CREATES[at], &CREATE_US[at], create)?
+        create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -618,34 +633,15 @@ pub(crate) fn pipeline(
     let _call = call("store", name);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    match unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) } {
-        Ok(()) => {
-            library.added.fetch_add(1, Ordering::Relaxed);
-        }
-        Err(stored) => {
-            // The name is held but its pipeline did not load: it is made
-            // again at every start. The first few are named with both
-            // errors so the part of the description that differs can be
-            // found.
-            let n = REMADE.fetch_add(1, Ordering::Relaxed);
-            if n < 16 {
-                let label = LABEL.with(|l| l.borrow().clone());
-                tracing::info!(
-                    name,
-                    label,
-                    load = %refused,
-                    store = %stored,
-                    "pipeline library: made a pipeline it holds under the same name and could not load"
-                );
-            }
-        }
+    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+        library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)
 }
 
 /// The commit headroom below which driver compiles are held back, in
 /// bytes: `VICTORY_COMPILE_HEADROOM_MB` (1536 unless set; 0 turns the gate
-/// off).
+/// off). Ported from the laptop fork (arnoudstorm/VIctory 174cb2a9).
 fn compile_headroom() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| headroom_setting(std::env::var("VICTORY_COMPILE_HEADROOM_MB").ok().as_deref()))
@@ -672,72 +668,6 @@ fn commit_room() -> Option<u64> {
     Some((info.CommitLimit.saturating_sub(info.CommitTotal) * info.PageSize) as u64)
 }
 
-/// The loads and creates by kind with their mean times, the library's
-/// misses and the pipelines put aside for the compile gate, for the log.
-pub(crate) fn kind_stats() -> String {
-    let n = |a: &[AtomicU64; 2], i: usize| a[i].load(Ordering::Relaxed);
-    let mean = |count: u64, us: u64| if count == 0 { 0.0 } else { us as f64 / count as f64 / 1e3 };
-    let side = |i: usize, kind: &str| {
-        format!(
-            "{kind}: {} loads ({:.1} ms each), {} creates ({:.1} ms each)",
-            n(&LOADS, i),
-            mean(n(&LOADS, i), n(&LOAD_US, i)),
-            n(&CREATES, i),
-            mean(n(&CREATES, i), n(&CREATE_US, i)),
-        )
-    };
-    format!(
-        "{}; {}; misses {}; put aside for the compile gate {}; compiles held {} ({} ms)",
-        side(0, "graphics"),
-        side(1, "compute"),
-        MISSES.load(Ordering::Relaxed),
-        DEFERRED.load(Ordering::Relaxed),
-        HELD[0].load(Ordering::Relaxed),
-        HELD[1].load(Ordering::Relaxed),
-    )
-}
-
-/// Runs `f`, counting it in `count` and its microseconds in `us`.
-fn timed<T>(count: &AtomicU64, us: &AtomicU64, f: impl FnOnce() -> T) -> T {
-    let began = std::time::Instant::now();
-    let out = f();
-    count.fetch_add(1, Ordering::Relaxed);
-    us.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    out
-}
-
-/// Whether this thread puts its pipeline aside rather than queue at the
-/// compile gate: it may ([`may_defer`]), compiles are held back now, and
-/// another thread is already at the gate. Queued at the gate, each worker
-/// would hold a pipeline the library cannot load for up to ten seconds, one
-/// after another, while pipelines the library does hold wait behind them.
-fn defer_compile() -> bool {
-    if !MAY_DEFER.get() || !AT_GATE.load(Ordering::Acquire) || !compiles_held_back() {
-        return false;
-    }
-    DEFERRED_HERE.set(true);
-    DEFERRED.fetch_add(1, Ordering::Relaxed);
-    true
-}
-
-/// Whether a thread holds the compile gate (waits at it or compiles).
-static AT_GATE: AtomicBool = AtomicBool::new(false);
-
-/// Whether the compile gate is held: pipelines put aside wait for it.
-pub(crate) fn gate_held() -> bool {
-    AT_GATE.load(Ordering::Acquire)
-}
-
-/// The compile gate, held while one compile waits for room and runs.
-pub(crate) struct Gate(#[allow(dead_code)] MutexGuard<'static, ()>);
-
-impl Drop for Gate {
-    fn drop(&mut self) {
-        AT_GATE.store(false, Ordering::Release);
-        super::make::gate_opened();
-    }
-}
-
 /// Compiles made one at a time while commit room is short.
 static SHORT_OF_ROOM: Mutex<()> = Mutex::new(());
 /// Compiles held back so far, and the milliseconds they waited.
@@ -751,77 +681,34 @@ static HELD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// used up (a 16 GB laptop in the world: 1.4 GB left) a burst of them can
 /// take what the title's own allocations then fail for. `None` when there
 /// is room: compiles run as they always did.
-fn room_to_compile() -> Option<Gate> {
+fn room_to_compile() -> Option<MutexGuard<'static, ()>> {
     let limit = compile_headroom();
-    let floor = compile_min_avail();
     #[cfg(windows)]
     let room = commit_room();
     #[cfg(not(windows))]
     let room: Option<u64> = None;
-    #[cfg(windows)]
-    let physical = crate::host::available_physical_ram;
-    #[cfg(not(windows))]
-    let physical = || -> Option<u64> { None };
-    let short = |room: Option<u64>, available: Option<u64>| short_of_room(room, limit, available, floor);
-    if !short(room, physical()) {
+    if limit == 0 || room.is_none_or(|r| r >= limit) {
         return None;
     }
     let guard = SHORT_OF_ROOM.lock().unwrap_or_else(|e| e.into_inner());
-    AT_GATE.store(true, Ordering::Release);
-    let guard = Gate(guard);
     let began = std::time::Instant::now();
     #[cfg(windows)]
-    while began.elapsed() < std::time::Duration::from_secs(10) && short(commit_room(), physical()) {
+    while began.elapsed() < std::time::Duration::from_secs(10) && commit_room().is_some_and(|r| r < limit) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    let ms = began.elapsed().as_millis() as u64;
     let held = HELD[0].fetch_add(1, Ordering::Relaxed) + 1;
-    let waited = HELD[1].fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed) + began.elapsed().as_millis() as u64;
+    let waited = HELD[1].fetch_add(ms, Ordering::Relaxed) + ms;
     if held.is_power_of_two() {
         tracing::info!(
             held,
             waited_ms = waited,
             room_mb = room.unwrap_or(0) >> 20,
             limit_mb = limit >> 20,
-            avail_floor_mb = floor >> 20,
-            put_aside = DEFERRED.load(Ordering::Relaxed),
-            "driver compiles held back: the system's commit room or physical RAM is short (VICTORY_COMPILE_HEADROOM_MB, VICTORY_COMPILE_MIN_AVAIL_MB)"
+            "driver compiles held back: the system's commit room is short (VICTORY_COMPILE_HEADROOM_MB)"
         );
     }
     Some(guard)
-}
-
-/// Whether driver compiles are held back now ([`room_to_compile`]).
-fn compiles_held_back() -> bool {
-    let (limit, floor) = (compile_headroom(), compile_min_avail());
-    #[cfg(windows)]
-    return short_of_room(commit_room(), limit, crate::host::available_physical_ram(), floor);
-    #[cfg(not(windows))]
-    return short_of_room(None, limit, None, floor);
-}
-
-/// Available physical RAM below which driver compiles go one at a time, as
-/// when commit room is short, in bytes: `VICTORY_COMPILE_MIN_AVAIL_MB` (off
-/// unless set: game test 11 built no pipelines at all and still met the
-/// guard's floor, so compiles are not shown to be the pressure). Commit room alone never
-/// trips on a 16 GB laptop with a large page file (≈13 GB of commit room
-/// while available RAM fell to ≈200 MB in runs 5-10), so the gate also asks
-/// the RAM the driver's compile memory actually takes.
-fn compile_min_avail() -> u64 {
-    static LIMIT: OnceLock<u64> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("VICTORY_COMPILE_MIN_AVAIL_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            << 20
-    })
-}
-
-/// Whether a compile must wait: commit `room` under `limit`, or `available`
-/// physical RAM under `floor` (a 0 limit or floor turns that part off; an
-/// unknown figure never holds a compile back).
-fn short_of_room(room: Option<u64>, limit: u64, available: Option<u64>, floor: u64) -> bool {
-    (limit != 0 && room.is_some_and(|r| r < limit)) || (floor != 0 && available.is_some_and(|a| a < floor))
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -870,7 +757,9 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
-    let used: Vec<String> = USED.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().cloned().collect();
+    // Through `used`: a process that asked for none yet (`victory shaders`)
+    // must not write the earlier runs' list over with nothing.
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -886,17 +775,17 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
+    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
+        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
             bytes,
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
-            remade = REMADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
-            stats = %kind_stats(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -933,11 +822,64 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a reader never sees a part.
+/// `path`: a reader never sees a part. Serialised so concurrent worker and
+/// shutdown saves do not race on the same staging file or target rename.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    use std::sync::atomic::AtomicU64;
+    static WRITING: Mutex<()> = Mutex::new(());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{n}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// How long each title pipeline that took long to make took, in ms (beside
+/// the early list; a key may be there more than once).
+const SLOW_FILE: &str = "slow-pipelines.txt";
+/// A pipeline that takes this long is one ([`slow`]).
+pub(crate) const SLOW_MS: u64 = 1000;
+static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+
+fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
+    let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+    if slow.is_none() {
+        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
+        *slow = Some(
+            listed
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
+                .collect(),
+        );
+    }
+    slow
+}
+
+/// Whether making the title pipeline with `key` took [`SLOW_MS`] in this or
+/// an earlier run.
+pub(crate) fn slow(key: &str) -> bool {
+    slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
+}
+
+/// The title pipeline with `key` took `ms` to make.
+pub(crate) fn note_time(key: &str, ms: u64) {
+    if ms < SLOW_MS {
+        return;
+    }
+    let mut slow = slow_ones();
+    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
+    if ms > *known {
+        *known = ms;
+        // With the next save of the early list.
+        USED_CHANGED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
@@ -959,7 +901,25 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
+///
+/// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
+/// requested before or not, so that the driver's own cache holds it for
+/// later runs.
+///
+/// `VICTORY_EARLY_PIPELINES=0`: none is started at creation; each is made
+/// when a draw first wants it. The list is still read and saved, so a later
+/// run with early starts finds it whole. On a 16 GB Radeon 780M laptop the
+/// 2,663 listed pipelines made during loading were 0.9-1.4 GB of private
+/// memory 40 s in (laptop round 24).
 pub(crate) fn wanted_early(key: &str) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    static NONE: OnceLock<bool> = OnceLock::new();
+    if *NONE.get_or_init(|| std::env::var_os("VICTORY_EARLY_PIPELINES").is_some_and(|v| v == "0")) {
+        return false;
+    }
+    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
+        return true;
+    }
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
@@ -984,20 +944,6 @@ mod tests {
         assert_eq!(headroom_setting(Some("lots")), 1536 << 20);
     }
 
-    /// The gate trips on either commit room or physical RAM; a part whose
-    /// threshold is 0 or whose figure is unknown never trips it.
-    #[test]
-    fn compile_gate_asks_commit_room_and_physical_ram() {
-        const G: u64 = 1 << 30;
-        // Run 10's shape: plenty of commit room, physical RAM nearly gone.
-        assert!(short_of_room(Some(13 * G), 1536 << 20, Some(200 << 20), 1024 << 20));
-        assert!(!short_of_room(Some(13 * G), 1536 << 20, Some(3 * G), 1024 << 20));
-        assert!(short_of_room(Some(G), 1536 << 20, Some(3 * G), 1024 << 20));
-        assert!(!short_of_room(Some(13 * G), 1536 << 20, Some(200 << 20), 0));
-        assert!(!short_of_room(Some(G), 0, Some(3 * G), 1024 << 20));
-        assert!(!short_of_room(None, 1536 << 20, None, 1024 << 20));
-    }
-
     #[cfg(windows)]
     #[test]
     fn commit_room_is_reported() {
@@ -1014,6 +960,32 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// A pipeline with static samplers is made, not looked up in the library
+    /// (with or without a host); the guard gives the setting back.
+    #[test]
+    fn pipelines_with_static_samplers_skip_the_library() {
+        let looked = std::cell::Cell::new(false);
+        {
+            let _guard = with_static_samplers(true);
+            let made = pipeline(
+                "with static samplers",
+                |_, _| {
+                    looked.set(true);
+                    Err(windows::core::Error::empty())
+                },
+                || Err(windows::core::Error::empty()),
+            );
+            assert!(made.is_err());
+            assert!(!looked.get(), "the library was asked");
+            {
+                let _inner = with_static_samplers(false);
+                assert!(!STATIC_SAMPLERS.get());
+            }
+            assert!(STATIC_SAMPLERS.get());
+        }
+        assert!(!STATIC_SAMPLERS.get());
     }
 
     #[test]
@@ -1127,5 +1099,28 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    #[test]
+    fn concurrent_write_atomically_never_fails_or_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("host-pipelines.bin");
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let payload = vec![b'a' + t as u8; 4096];
+                    for _ in 0..30 {
+                        write_atomically(&target, &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_bytes = std::fs::read(&target).unwrap();
+        assert_eq!(final_bytes.len(), 4096);
+        assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
     }
 }
