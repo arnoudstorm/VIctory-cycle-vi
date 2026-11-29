@@ -19,18 +19,14 @@ The primary development target is currently the AMD Radeon 780M integrated GPU w
 | Metric                            |           Result |
 | --------------------------------- | ---------------: |
 | Engineering phases reached        |               72 |
-| Recorded benchmark attempts       |             117+ |
-| Cumulative benchmark runtime      |          2h 44m+ |
+| Deduplicated benchmark attempts  |              177 |
+| Valid launches                   |              166 |
+| Measured runtime                 |   14,583 seconds |
 | Latest passing workspace tests    |            1,138 |
 | Latest failing workspace tests    |                3 |
 | Ignored workspace tests           |               52 |
-| Highest recorded startup FPS      |              650 |
-| Intro presentation FPS            | Approximately 30 |
-| Historical complex-rendering peak |          3.9 FPS |
 
-Startup and menu FPS must not be confused with gameplay FPS.
-
-Some results were obtained using local experimental branches and are not necessarily available in the public build.
+The deduplicated audit counts attempts, valid launches, and elapsed runtime. Startup, intro, and gameplay performance are measured separately. Historical results from private experimental builds apply to their recorded revisions and workloads. The public source build and launcher options are documented under Getting started.
 
 ---
 
@@ -100,51 +96,61 @@ Intel integrated graphics has not yet been validated.
 
 ## Getting started
 
-This repository provides compatibility-layer source code and research documentation.
+Use only authorized test content. The repository distributes compatibility-layer code, research documentation, and synthetic fixtures. Keep authorized title files and derived data outside the checkout. [Asset policy](docs/asset-policy.md)
 
-Use only legally obtained, authorized test content. No proprietary game files, encryption keys or unauthorized SDK materials are distributed.
+### Quick Start
 
-Developers should review:
-
-- [Architecture documentation](docs/architecture.md)
-- [Asset policy](docs/asset-policy.md)
-- [Upstream Foxhound documentation](docs/README-foxhound.md)
-- [Windows memory troubleshooting](docs/windows-memory.md)
-
-### Development prerequisites
-
-- [Git](https://git-scm.com/)
-- [Rust](https://rustup.rs/)
-- [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-- Windows SDK
-- Compatible graphics drivers
-
-### Clone the repository
+Install [Git](https://git-scm.com/), [Rust through rustup](https://rustup.rs/), and [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**, the x64 MSVC compiler and linker, and a Windows SDK. From the checkout, rustup selects Rust **1.98.1** and the `x86_64-pc-windows-msvc` target from [rust-toolchain.toml](rust-toolchain.toml).
 
 ```powershell
 git clone https://github.com/arnoudstorm/VIctory-cycle-vi.git
-cd VIctory-cycle-vi
+Set-Location VIctory-cycle-vi
+cargo build --release --locked -p victory
 ```
 
-### Run workspace tests
+Cargo writes `target\release\victory.exe` with its default output settings. Keep that output location for the launchers. The first build needs network access for dependencies unless Cargo already has them cached. Building requires neither title files nor vendor graphics libraries.
+
+### Launch an authorized title workload
+
+From the checkout root, set `VICTORY_GAME_DIR` to the directory containing your authorized `game_scarlett_master.exe` and start the Series S preset. This launcher uses a prebuilt Pareto executable beside the script if present, otherwise it uses the Cargo release executable.
 
 ```powershell
-cargo test --workspace
+$env:VICTORY_GAME_DIR = 'D:\victory-test\authorized-title'
+.\Play-VIctory.cmd
 ```
 
-### Run GPU tests
+For the inherited NVIDIA launcher, pass the executable path with `-Exe`, even when `VICTORY_GAME_DIR` or `victory.toml` is set. For a baseline without DLSS and with fresh settings, use Series S with `-Dlss off`. Saved F1 settings can override launch options.
 
 ```powershell
-cargo test -p victory-gpu
+powershell -ExecutionPolicy Bypass -File .\scripts\play-nvidia.ps1 -Exe 'D:\victory-test\authorized-title\game_scarlett_master.exe' -SeriesS -Dlss off
 ```
 
-### Run shader tests
+The PowerShell launcher builds if the selected executable is missing. Rerun the Cargo build to refresh an existing binary after source changes. The launcher prints its log location at startup. Vendor dependencies are listed under [External graphics libraries](#external-graphics-libraries).
+
+### Developer regression testing
+
+Use a fresh PowerShell session with no title paths or experimental runtime overrides. The repository provides generated fixtures for synthetic regressions. GPU tests may require a working Direct3D 12 adapter. Leave ignored tests opt-in and check their prerequisites before selecting them.
 
 ```powershell
-cargo test -p victory-shader
+cargo test --locked --release -p victory-shader
+cargo test --locked --release -p victory-gpu --lib
+cargo test --locked --workspace --release --no-fail-fast
 ```
 
-Tests requiring external assets should only be executed with authorized content.
+For tests or tools that need separate writable locations, set these overrides for the current PowerShell session. Keep persistent data outside the disposable cache.
+
+```powershell
+$env:VICTORY_CACHE_DIR = 'D:\victory-test\cache'
+$env:VICTORY_DATA_DIR = 'D:\victory-test\data'
+```
+
+Alternatively, copy [victory.example.toml](victory.example.toml) to `victory.toml` and edit `[paths]`, or set `VICTORY_CONFIG` to an existing configuration file. Nonempty environment overrides take precedence. Leave `game_dir` and `test_titles` unset for synthetic-only work. For separately authorized title checks, `VICTORY_GAME_DIR` supplies the primary input directory and `VICTORY_TEST_TITLES` supplies semicolon-separated directories to tools that read it.
+
+For diagnostics-only work, build `target\diag\victory.exe` separately. The PowerShell launcher selects it with `-Build diag`.
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+```
 
 ---
 
@@ -314,8 +320,10 @@ A high startup FPS does not demonstrate playable performance.
 
 ---
 
-## Latest AMD performance measurements
+## Historical AMD observations
 ### Startup benchmark series
+
+**Historical observations, unverified for the current public build.**
 
 | Run          | Peak startup FPS |
 | ------------ | ---------------: |
@@ -332,6 +340,9 @@ The six sessions subsequently reached approximately 30 FPS during lightweight in
 These measurements were recorded on the Radeon 780M.
 
 ### Historical complex-rendering progression
+
+**Historical observations, unverified for the current public build.**
+
 | Milestone        | Reported peak FPS |
 | ---------------- | ----------------: |
 | Initial baseline |               0.3 |
@@ -421,6 +432,9 @@ The inherited upstream documentation reports:
 - Windows 11.
 
 ### Upstream reported results
+
+**Historical upstream reports, unverified for the current Cycle VI public build.**
+
 | Measurement               | Result                             |
 | ------------------------- | ---------------------------------- |
 | Opening rooms             | 26–30 rendered FPS                 |
@@ -463,6 +477,16 @@ Foxhound's independent RTX 4070 SUPER measurements are available in its original
 
 ## Troubleshooting
 
+### Build failures
+
+Run `rustc --version` and `cargo --version` from the checkout. If `link.exe`, `delayimp.lib`, or Windows SDK libraries are missing, verify the x64 MSVC tools and Windows SDK components in Visual Studio Installer. Reopen PowerShell or use Developer PowerShell for Visual Studio and retry the locked build. For a dependency download failure, start with the first Cargo error.
+
+### Black screen or missing graphics dependencies
+
+Check the launch log for Shader Model 6.6, D3D12 initialization errors, pending pipelines, or a blocked texture queue. On Windows 10, `D3D12\D3D12Core.dll` may be needed beside the actual runner. After building, `.\target\release\victory.exe get-d3d12` installs Microsoft's runtime beside that executable. If the menu or audio works and the scene stays black, try Series S with frame generation off and check memory pressure.
+
+For missing DLSS or FSR support, check the startup notice and the vendor DLL locations. From the checkout root, `Get-NVIDIA-DLSS.cmd` fetches Streamline and `Get-AMD-FSR.cmd` fetches FidelityFX. The PowerShell launcher also honors `VICTORY_STREAMLINE_DIR` and `VICTORY_FIDELITYFX_DIR`.
+
 ### Application closes unexpectedly
 
 Record:
@@ -486,6 +510,9 @@ Record:
 An error code alone does not establish the underlying cause.
 
 ### Memory pressure
+
+Check **Committed** under Task Manager’s **Performance > Memory**, and compare dedicated and shared GPU memory under **Performance > GPU**. On the Radeon 780M, GPU use draws on system RAM. If the system approaches its commit limit, check the page file and available SSD space. Retry with Series S and frame generation off.
+
 - Close unnecessary applications.
 - Keep the pagefile enabled and system-managed.
 - Maintain sufficient free SSD space.
